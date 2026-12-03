@@ -1,26 +1,35 @@
-GLSLPass : AbstractOut {
+GLSLPass : UGen {
 	*kr {|out, def, in, params|
 		var signals;
 
-		def = case
-		{ def.isKindOf(GLSLDef) } { def }
+		var defNum = case
+		{ def.isKindOf(GLSLDef) } { def.number }
 		{ def.isKindOf(Integer) } { def }
-		{ def.isKindOf(Symbol) } { GLSLDef(def) }
-		{ def.isKindOf(String) } { GLSLDef(def.asSymbol) }
+		{ def.isKindOf(Symbol) } { GLSLDef.getNumber(def) }
+		{ def.isKindOf(String) } { GLSLDef.getNumber(def.asSymbol) }
 		{ Error("invalid input for def").throw; };
 
 		in = in.asArray;
 		params = params.asArray;
+		signals = in ++ params;
 
-		// translate def to number
 		^this.multiNew(
+			\control,
 			out,
-			def,
+			defNum,
 			in.size,
 			params.size,
 			*signals,
 		);
 	}
+
+	init { |...theInputs|
+		inputs = theInputs;
+		// @todo how to make this 0?
+		^this.initOutputs(1, rate);
+	}
+
+	hasSideEffect { ^true; }
 }
 
 // is essentialle a FBO

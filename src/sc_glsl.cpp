@@ -30,14 +30,68 @@ std::unordered_map<int, GLuint> gShaders;
 // generic vertex shader
 GLuint gQuadVAO = 0;
 GLuint gQuadVBO = 0;
+
+// sharing between ugen and glsl thread
+std::array<PassSlot, kMaxPassSlots> gPassSlots;
+std::atomic<uint64_t> gPassOrderCounter{1};
+auto gStartTime = std::chrono::steady_clock::now();
+
+// b/c we want to preserve the node order in supercollider also for
+// the glsl renderer, we have a counter which simply increments by 1
+// each time a PassState gets written.
+// The simple effect: since the server goes through the nodes in order,
+// the PassState will also have the same incremental order.
+uint64_t gPassCounter = 0;
 }
 
 
 GLSLPass::GLSLPass() {
-  set_calc_function<GLSLPass, &GLSLPass::next>();
+  // @todo this is not supernova safe which would probably need some guarding
+  for (int i = 0; i < kMaxPassSlots; ++i) {
+    if (!gPassSlots[i].active.load()) {
+      mSlotIndex = i;
+      break;
+    }
+  }
+  if (mSlotIndex < 0) {
+    Print("ERROR: GLSLPass has no free slots left\n");
+  }
+  gPassSlots[mSlotIndex].active.store(true);
+
+  set_calc_function<GLSLPass, &GLSLPass::next_k>();
 }
 
-void GLSLPass::next(int numSamples) {  }
+GLSLPass::~GLSLPass() {
+  gPassSlots[mSlotIndex].active.store(false);
+}
+
+void GLSLPass::next_k(int numSamples) {
+  if (mSlotIndex < 0) return;
+
+  PassSlot& slot = gPassSlots[mSlotIndex];
+  int writeIdx = 1 - slot.readIndex.load();
+  PassState& dest = slot.buffers[writeIdx];
+
+  dest.outBus = static_cast<int>(in0(0));
+  dest.shaderID = static_cast<int>(in0(1));
+  // todo check this against the max from the server
+  dest.numIns = static_cast<int>(in0(2));
+  dest.numParams = static_cast<int>(in0(3));
+
+  dest.order = ++gPassCounter;
+
+  const int inputOffset = 4;
+  for (int i=0; i < dest.numIns; i++) {
+    dest.inBuses[i] = static_cast<int>(in0(inputOffset + i));
+  }
+
+  const int paramOffset = inputOffset + dest.numIns;
+  for (int i=0; i < dest.numParams; i++) {
+    dest.params[i] = in0(paramOffset + i);
+  }
+
+  slot.readIndex.store(writeIdx);
+}
 
 // ************
 // Window setup
@@ -263,6 +317,82 @@ void processShaderQueue() {
   }
 }
 
+// process passes
+void renderPasses() {
+  // start by ordering the pass renderers according to the node order from scsynth
+  static std::vector<PassState> passStateList;
+  passStateList.reserve(kMaxPassSlots);
+
+  passStateList.clear();
+
+  for (int i=0; i<kMaxPassSlots; i++) {
+    if (gPassSlots[i].active.load()) {
+      int rdIdx = gPassSlots[i].readIndex.load();
+      passStateList.push_back(gPassSlots[i].buffers[rdIdx]);
+    }
+  }
+
+  if (passStateList.empty()) return;
+
+  std::sort(passStateList.begin(), passStateList.end(), [](const PassState& a, const PassState& b) {
+    return a.order < b.order;
+  });
+
+  float elasped = std::chrono::duration<float>(std::chrono::steady_clock::now() - gStartTime).count();
+
+  glBindVertexArray(gQuadVAO);
+
+  for (auto& state : passStateList) {
+    auto fboIt = gFbos.find(state.outBus);
+    auto shaderIt = gShaders.find(state.shaderID);
+    if (fboIt == gFbos.end() || shaderIt == gShaders.end()) {
+      // mh - something gone south...
+      continue;
+    }
+
+    const FBO& targetFbo = fboIt->second;
+    GLuint prog = shaderIt->second;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo.fboID);
+    glViewport(0, 0, targetFbo.width, targetFbo.height);
+    glUseProgram(prog);
+
+    // add default uniforms - maybe add further things here in the future
+    if (GLint loc = glGetUniformLocation(prog, "u_resolution"); loc != -1) {
+      glUniform2f(loc, static_cast<float>(targetFbo.width), static_cast<float>(targetFbo.height));
+    }
+    if (GLint loc = glGetUniformLocation(prog, "u_time"); loc != -1) {
+      glUniform1f(loc, elasped);
+    }
+
+    // binding FBO textures
+    char nameBuf[32];
+    for (int i =0; i < state.numIns; ++i) {
+      auto inFboIt = gFbos.find(state.inBuses[i]);
+      if (inFboIt == gFbos.end()) continue;
+
+      glActiveTexture(GL_TEXTURE0+i);
+      glBindTexture(GL_TEXTURE_2D, inFboIt->second.textureID);
+
+      snprintf(nameBuf, sizeof(nameBuf), "u_tex%d", i);
+      if (GLint loc = glGetUniformLocation(prog, nameBuf); loc != -1) {
+        glUniform1i(loc , i);
+      }
+    }
+
+    // binding fbo parameters
+    for (int i=0; i < state.numParams; i++) {
+      snprintf(nameBuf, sizeof(nameBuf), "u_p%d", i);
+      if (GLint loc = glGetUniformLocation(prog, nameBuf); loc != -1) {
+        glUniform1f(loc, state.params[i]);
+      }
+    }
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+  }
+
+  glBindVertexArray(0);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
 
 void initGlslResources() {
   initVertexShader();
@@ -287,7 +417,7 @@ void renderThreadMain(std::stop_token stopToken) {
     processFboQueue();
     processShaderQueue();
 
-    // todo render fbos
+    renderPasses();
 
     if (gWindowVisible.load()) {
       int fbW, fbH;
