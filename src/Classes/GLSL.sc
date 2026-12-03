@@ -25,8 +25,6 @@ GLSLPass : UGen {
 
 	init { |...theInputs|
 		inputs = theInputs;
-		// @todo how to make this 0?
-		^this.initOutputs(1, rate);
 	}
 
 	hasSideEffect { ^true; }

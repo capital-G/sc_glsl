@@ -151,39 +151,44 @@ namespace GlslSetup {
 
 // FBO management
 void freeFbo(FBO& target) {
-  if (target.textureID) glDeleteTextures(1, &target.textureID);
-  if (target.fboID) glDeleteFramebuffers(1, &target.fboID);
+  for (int i=0; i < 2; i++) {
+    if (target.textureID[i]) glDeleteTextures(1, &target.textureID[i]);
+    if (target.fboID[i]) glDeleteFramebuffers(1, &target.fboID[i]);
+  }
   target = {};
 }
 
 void createOrResizeFbo(FBO& target, int width, int height) {
-  if (target.fboID != 0) {
+  if (target.fboID[0] != 0) {
     freeFbo(target);
   }
 
   target.width = width;
   target.height = height;
+  target.activeIdx = 0;
 
-  // create off-screen texture
-  glGenTextures(1, &target.textureID);
-  glBindTexture(GL_TEXTURE_2D, target.textureID);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, target.width, target.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  for (int i=0; i < 2; i++) {
+    // create off-screen texture
+    glGenTextures(1, &target.textureID[i]);
+    glBindTexture(GL_TEXTURE_2D, target.textureID[i]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, target.width, target.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
-  // clamping + filtering
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // clamping + filtering
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-  // create fbo and attach the texture
-  glGenFramebuffers(1, &target.fboID);
-  glBindFramebuffer(GL_FRAMEBUFFER, target.fboID);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.textureID, 0);
+    // create fbo and attach the texture
+    glGenFramebuffers(1, &target.fboID[i]);
+    glBindFramebuffer(GL_FRAMEBUFFER, target.fboID[i]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.textureID[i], 0);
 
-  // reset to black to clear memory garbage
-  glViewport(0, 0, width, height);
-  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
+    // reset to black to clear memory garbage
+    glViewport(0, 0, width, height);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
 
   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
     Print("GLSL: Framebuffer incomplete for bus\n");
@@ -350,10 +355,21 @@ void renderPasses() {
       continue;
     }
 
-    const FBO& targetFbo = fboIt->second;
+    FBO& targetFbo = fboIt->second;
     GLuint prog = shaderIt->second;
 
-    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo.fboID);
+    bool isSelfFb = false;
+    for (int i =0; i < state.numIns; ++i) {
+      if (state.inBuses[i] == state.outBus) {
+        isSelfFb = true;
+      }
+    }
+
+    // if we are feedbacking we write to the other buffer
+    // otherwise do not do it to keep layering possible
+    int wridIdx = isSelfFb ? (1 - targetFbo.activeIdx) : targetFbo.activeIdx;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo.fboID[wridIdx]);
     glViewport(0, 0, targetFbo.width, targetFbo.height);
     glUseProgram(prog);
 
@@ -371,8 +387,10 @@ void renderPasses() {
       auto inFboIt = gFbos.find(state.inBuses[i]);
       if (inFboIt == gFbos.end()) continue;
 
+      const FBO& srcFbo = inFboIt->second;
+
       glActiveTexture(GL_TEXTURE0+i);
-      glBindTexture(GL_TEXTURE_2D, inFboIt->second.textureID);
+      glBindTexture(GL_TEXTURE_2D, srcFbo.textureID[srcFbo.activeIdx]);
 
       snprintf(nameBuf, sizeof(nameBuf), "u_tex%d", i);
       if (GLint loc = glGetUniformLocation(prog, nameBuf); loc != -1) {
@@ -388,6 +406,9 @@ void renderPasses() {
       }
     }
     glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // flip activeIdx such that others can read the newly rendered texture
+    targetFbo.activeIdx = wridIdx;
   }
 
   glBindVertexArray(0);
@@ -434,7 +455,7 @@ void renderThreadMain(std::stop_token stopToken) {
         const auto& fbo = it->second;
 
         // bind fbo as read and screen to write
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.fboID);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo.fboID[fbo.activeIdx]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 
         glBlitFramebuffer(

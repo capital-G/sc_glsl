@@ -129,7 +129,6 @@ Ndef(\y, {
 * [ ] Fix crash when dragging windows between screens
 * [ ] Support for Linux and Windows
 * [ ] Add high-level library (maybe out of scope?)
-* [ ] Feedback support for FBOs
 
 ## License
 

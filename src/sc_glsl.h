@@ -13,8 +13,10 @@ static constexpr int kMaxInBuses = 8;
 static constexpr int kMaxParams = 16;
 
 struct FBO {
-  GLuint fboID = 0;
-  GLuint textureID = 0;
+  GLuint fboID[2] = {0, 0};
+  GLuint textureID[2] = {0, 0};
+  // points to the latest valid texture for reading
+  int activeIdx = 0;
   int width = 0;
   int height = 0;
 };
