@@ -115,7 +115,10 @@ GLSLDef {
 	}
 
 	*new {|name, code|
-		^this.super.newCopyArgs(name.asSymbol, code.asString).init;
+		var res = super.newCopyArgs(name.asSymbol, code.asString, counter).init;
+		counter = counter + 1;
+		all[name] = res;
+		^res.init;
 	}
 
 	*getNumber {|name|
@@ -129,6 +132,16 @@ GLSLDef {
 	}
 
 	send {|server|
-		// register via plugin cmd using the number
+		server = server ? Server.default;
+		server.sendMsg(*GLSLDef.sendCmd(number, code).postln);
+	}
+
+	*sendCmd { |number, code|
+		^[
+			\cmd,
+			\glslAddShader,
+			number,
+			code,
+		]
 	}
 }

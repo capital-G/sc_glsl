@@ -22,7 +22,14 @@ std::mutex gFboQueueMutex;
 std::vector<FBORequest> gPendingFboRequests;
 std::unordered_map<int, FBO> gFbos;
 
-// @toho shaders
+// shaders
+std::mutex gShaderQueueMutex;
+std::vector<ShaderRequest> gPendingShaderRequests;
+std::unordered_map<int, GLuint> gShaders;
+
+// generic vertex shader
+GLuint gQuadVAO = 0;
+GLuint gQuadVBO = 0;
 }
 
 
@@ -87,13 +94,8 @@ void initMainThreadWindow() {
 // **********
 
 namespace GlslSetup {
-void initGlslResources() {
-  // todo allocate fbo pool and other stuff ;)
-}
-
 
 // FBO management
-
 void freeFbo(FBO& target) {
   if (target.textureID) glDeleteTextures(1, &target.textureID);
   if (target.fboID) glDeleteFramebuffers(1, &target.fboID);
@@ -156,6 +158,115 @@ void processFboQueue() {
   }
 }
 
+// shader stuff
+
+// only call this from glsl thread!
+void initVertexShader() {
+  // 2 triangles covering the -1.0 to 1.0 square
+  const float quadVertices[] = {
+    // first triangle
+    -1.0f, -1.0f,
+    1.0f, -1.0f,
+    -1.0f, 1.0f,
+    // second triangle
+    -1.0f, 1.0f,
+    1.0f, -1.0f,
+    1.0f, 1.0f,
+  };
+
+  glGenVertexArrays(1, &gQuadVAO);
+  glGenBuffers(1, &gQuadVBO);
+
+  glBindVertexArray(gQuadVAO);
+  glBindBuffer(GL_ARRAY_BUFFER, gQuadVBO);
+  glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), &quadVertices, GL_STATIC_DRAW);
+
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+
+  glBindVertexArray(0);
+}
+
+
+static const char* kVertexShaderSrc = R"(
+  #version 410 core
+  layout (location = 0) in vec2 aPos;
+  void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+  }
+)";
+
+GLuint compileStage(GLenum type, const char* src) {
+  GLuint shader = glCreateShader(type);
+  glShaderSource(shader, 1, &src, nullptr);
+  glCompileShader(shader);
+
+  GLint ok = 0;
+  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    char log[1024];
+    glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+    Print("ERROR: GLSL Compile Error: \n%s\n", log);
+    glDeleteShader(shader);
+    return 0;
+  }
+  return shader;
+}
+
+GLuint compileShaderProgram(const std::string& fragSrc) {
+  GLuint vertexShader = compileStage(GL_VERTEX_SHADER, kVertexShaderSrc);
+  if (!vertexShader) return 0;
+
+  GLuint fragmentShader = compileStage(GL_FRAGMENT_SHADER, fragSrc.c_str());
+  if (!fragmentShader) {
+    glDeleteShader(vertexShader);
+    return 0;
+  }
+
+  GLuint program = glCreateProgram();
+  glAttachShader(program, vertexShader);
+  glAttachShader(program, fragmentShader);
+  glLinkProgram(program);
+
+  glDeleteShader(vertexShader);
+  glDeleteShader(fragmentShader);
+
+  GLint ok = 0;
+  glGetProgramiv(program, GL_LINK_STATUS, &ok);
+  if (!ok) {
+    char log[1024];
+    glGetProgramInfoLog(program, sizeof(log), nullptr, log);
+    Print("ERROR: GLSL Link Error: \n%s\n", log);
+    glDeleteProgram(program);
+    return 0;
+  }
+  return program;
+}
+
+void processShaderQueue() {
+  std::vector<ShaderRequest> requests;
+  {
+    std::lock_guard<std::mutex> lock(gShaderQueueMutex);
+    if (gPendingShaderRequests.empty()) return;
+    requests.swap(gPendingShaderRequests);
+  }
+
+  for (const auto& request : requests) {
+    GLuint prog = compileShaderProgram(request.code);
+    if (prog != 0) {
+      if (auto it = gShaders.find(request.id); it != gShaders.end()) {
+        glDeleteShader(it->second);
+      }
+      gShaders[request.id] = prog;
+      Print("GLSL: Compiled shader ID %d\n", request.id);
+    }
+  }
+}
+
+
+void initGlslResources() {
+  initVertexShader();
+}
 
 // main thread creates window, but this is the glfw thread which takes care
 // of rendering so this is off the main and audio thread
@@ -174,7 +285,7 @@ void renderThreadMain(std::stop_token stopToken) {
   // the real render loop
   while (!stopToken.stop_requested()) {
     processFboQueue();
-    // todo compile shaders
+    processShaderQueue();
 
     // todo render fbos
 
@@ -265,6 +376,18 @@ void SCGLSLLib::freeFbo(World* in_world, void* in_user_data, sc_msg_iter* args, 
   gPendingFboRequests.push_back({id, 0, 0, true});
 }
 
+void SCGLSLLib::addShader(World* in_world, void* in_user_data, sc_msg_iter* args, void* reply_addr) {
+  int id = args->geti(0);
+  const char* code = args->gets("");
+  if (!code) {
+    Print("ERROR: GLSL - Invalid add shader command\n");
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(gShaderQueueMutex);
+  gPendingShaderRequests.push_back({id, code});
+}
+
 
 // ********************
 // Plugin bootstrapping
@@ -282,6 +405,7 @@ PluginLoad("GLSL") {
   ft->fDefinePlugInCmd("glslHide", SCGLSLLib::hide, nullptr);
   ft->fDefinePlugInCmd("glslFboAdd", SCGLSLLib::addFbo, nullptr);
   ft->fDefinePlugInCmd("glslFboFree", SCGLSLLib::freeFbo, nullptr);
+  ft->fDefinePlugInCmd("glslAddShader", SCGLSLLib::addShader, nullptr);
   // ft->fDefinePlugInCmd("glslRegister", Library::dyngenAddFileCallback, nullptr);
 }
 
